@@ -30,6 +30,7 @@ using Ceres.MCGS.Search.PathEvaluators;
 using Ceres.MCGS.Search.Phases;
 using Ceres.MCGS.Search.Phases.Evaluation;
 using Ceres.MCGS.Search.Strategies;
+using Ceres.MCGS.Utils;
 
 # endregion
 
@@ -49,14 +50,15 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
   #region Fields
 
   /// <summary>
-  /// The parent iterator which is processing this path.
+  /// The parent iterator which is processing this path
+  /// (null while the path is not in use, see Reinitialize).
   /// </summary>
-  public readonly MCGSIterator Iterator;
+  public MCGSIterator Iterator { get; private set; }
 
   /// <summary>
   /// Mode to be used when processing transpositions.
   /// </summary>
-  public readonly PathMode PathMode;
+  public PathMode PathMode { get; private set; }
 
   /// <summary>
   /// Unique identifying ID (used for debugging)    
@@ -146,14 +148,19 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
   #endregion
 
   /// <summary>
-  /// Resets all fields to default values.
+  /// Resets all fields to default values and assigns the path to the specified iterator.
+  /// Paths are pooled (see MCGSIteratorBuffers), so this takes the place of a constructor. Specifying null
+  /// for the iterator releases all references held by a path which will not be used for now.
   /// 
   /// TODO: consider alternate design 
   ///       (put all the mutable state in a single struct field 
   ///       and reset that struct to default).
   /// </summary>
-  internal void Reinitialize()
+  /// <param name="iterator"></param>
+  internal void Reinitialize(MCGSIterator iterator)
   {
+    Iterator = iterator;
+    PathMode = iterator == null ? default : iterator.PathMode;
     PathID = default;
     slots = default;
     parent = default;
@@ -202,17 +209,6 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
   public ref MCGSPathVisit FirstVisitRef => ref slots[0];
 
   #endregion
-
-
-  /// <summary>
-  /// Constructor for a new (root) path.
-  /// </summary>
-  /// <param name="iterator"></param>
-  public MCGSPath(MCGSIterator iterator)
-  {
-    Iterator = iterator;
-    PathMode = Engine.Manager.ParamsSearch.PathTranspositionMode;
-  }
 
 
   /// <summary>
@@ -434,6 +430,49 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
 
 
   /// <summary>
+  /// Maximum number of visits (nearest the leaf) covered by the prefetch methods below.
+  /// Visits further from the leaf are mostly shared with other paths and thus likely already in cache.
+  /// </summary>
+  const int MaxVisitsPrefetchedForBackup = 8;
+
+
+  /// <summary>
+  /// First stage of the prefetch done in advance of backing up this path: the slots of its own visits.
+  /// </summary>
+  internal unsafe void PrefetchSlotsForBackup()
+  {
+    int firstSlot = Math.Max(0, numSlotsUsed - MaxVisitsPrefetchedForBackup);
+    for (int i = numSlotsUsed - 1; i >= firstSlot; i--)
+    {
+      // Only used as a hint, thus harmless should the containing object ever be moved.
+      byte* slotAddress = (byte*)Unsafe.AsPointer(ref slots[i]);
+      Prefetcher.PrefetchLevel1(slotAddress);
+      Prefetcher.PrefetchLevel1(slotAddress + 64);
+      Prefetcher.PrefetchLevel1(slotAddress + 128);
+    }
+  }
+
+
+  /// <summary>
+  /// Second stage of the prefetch (once the slots have arrived):
+  /// the edges and nodes to be updated when backing up this path.
+  /// </summary>
+  internal unsafe void PrefetchGraphForBackup()
+  {
+    int firstSlot = Math.Max(0, numSlotsUsed - MaxVisitsPrefetchedForBackup);
+    for (int i = numSlotsUsed - 1; i >= firstSlot; i--)
+    {
+      ref readonly GEdge edge = ref slots[i].ParentChildEdge;
+      if (edge.edgeStructPtr != null)
+      {
+        Prefetcher.PrefetchLevel1ForWrite(edge.edgeStructPtr);
+        Prefetcher.PrefetchLevel1ForWrite(edge.ParentNode.nodePtr);
+      }
+    }
+  }
+
+
+  /// <summary>
   /// Returns a PositionWithHistory representing the full sequence of positions
   /// from the search root (including prehistory) to the leaf position.
   /// </summary>
@@ -509,9 +548,23 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
                                                : ref slots[PendingResumptionNextSlotToUse.Value];
 
 
-  public bool HashFoundInHistoryOrPrehistory(PosHash64 matchHashValue)
+  /// <summary>
+  /// Returns if the position is a draw-eligible repetition of a position
+  /// in this path, the search root, or the positions before the search root.
+  ///
+  /// Additionally reports if the position was seen exactly once
+  /// among the positions strictly before the search root (spine or prehistory).
+  /// Such a position is not draw-eligible (so false is returned) but is nevertheless
+  /// a repetition for purposes of the neural network repetition plane
+  /// (LC0 sets the plane whenever the position occurred earlier in the game).
+  /// </summary>
+  /// <param name="matchHashValue"></param>
+  /// <param name="seenOncePreRoot">true only if the return value is false and exactly one pre-root occurrence exists</param>
+  /// <returns></returns>
+  public bool HashFoundInHistoryOrPrehistory(PosHash64 matchHashValue, out bool seenOncePreRoot)
   {
     bool haveSeenRepetition = false;
+    seenOncePreRoot = false;
 
     // Process all visits in the composite path.
     foreach (MCGSPathVisitMember visitPair in PathVisitsLeafToRoot)
@@ -540,8 +593,13 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
       return true;
     }
 
-    return HashFoundInGraphRootPathOrPrehistory(Engine.Graph, Engine.SearchRootPathFromGraphRoot,
-                                                matchHashValue, ref haveSeenRepetition);
+    bool found = HashFoundInGraphRootPathOrPrehistory(Engine.Graph, Engine.SearchRootPathFromGraphRoot,
+                                                      matchHashValue, ref haveSeenRepetition);
+
+    // The search root was already excluded above, so haveSeenRepetition
+    // reflects only positions strictly before the search root.
+    seenOncePreRoot = !found && haveSeenRepetition;
+    return found;
   }
 
 
@@ -1001,13 +1059,25 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
     CalcPathTerminationFromUnexpandedLeaf(int minRepetitionCountForDraw,
                                          in MGPosition childPos,
                                          MGMoveList childMoves,
-                                         bool possiblyUseTablebase)
+                                         bool possiblyUseTablebase,
+                                         bool repetitionIsDrawEligible)
   {
     if (childMoves.NumMovesUsed == 0)
     {
       if (MGMoveGen.IsInCheck(in childPos, childPos.BlackToMove))// TODO: is there a flag set already by the GenerateMoves above?
       {
-        return (GameResult.Checkmate, -1, 0, false, false);
+        // Encode with the proven-checkmate magnitude (slightly beyond 1.0, and beyond the
+        // magnitude used for tablebase wins) rather than a bare -1. A bare -1 is numerically
+        // indistinguishable from a value head output of -1, so none of the ParamsSelect
+        // VIsForcedResult/VIsForcedWin/VIsForcedLoss/VIsCheckmate tests would fire for an
+        // actual mate, a tablebase win (magnitude approximately 1.01) would outrank being
+        // mated, and a mate in one at the root would have to clear the best-move
+        // visit-fraction gate rather than simply being played.
+        // The ply distance used is the depth of this mated leaf below the search root (the
+        // path currently extends only to its parent, hence one more ply), which makes
+        // shorter mates preferred when these values are backed up.
+        float lossP = ParamsSelect.LossPForProvenLoss(NumVisitsInPath + 1, isImmediateCheckmate: true);
+        return (GameResult.Checkmate, -lossP, 0, false, false);
       }
       else
       {
@@ -1023,8 +1093,11 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
     {
       return (GameResult.Draw, 0, 1, false, true);
     }
-    else if (childPos.RepetitionCount >= minRepetitionCountForDraw)
+    else if (repetitionIsDrawEligible && childPos.RepetitionCount >= minRepetitionCountForDraw)
     {
+      // N.B. repetitionIsDrawEligible is tested separately because RepetitionCount is also
+      //      set for a position seen only once before the search root, which sets the
+      //      neural network repetition plane but is not a draw.
       return (GameResult.Draw, 0, 1, true, false);
     }
     else if (possiblyUseTablebase && childPos.PieceCount <= Engine.Manager.evaluatorTB?.MaxCardinality)
@@ -1055,7 +1128,7 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
   /// </summary>
   /// <param name="childPos">The position to evaluate.</param>
   /// <param name="childMoves">Legal moves from the position.</param>
-  /// <param name="v">Output: the value (1.0 for win).</param>
+  /// <param name="v">Output: the proven win value (magnitude slightly above 1.0).</param>
   /// <param name="d">Output: the draw probability (0.0 for decisive).</param>
   /// <returns>True if a winning capture into tablebase was found.</returns>
   private bool TryGetTablebasePly1Termination(in MGPosition childPos, MGMoveList childMoves, out float v, out float d)
@@ -1098,11 +1171,18 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
       SelectTerminationInfo tbInfo = new();
       bool found = evaluatorTB.Lookup(this, capturePos.ToPosition, ref tbInfo);
 
-      if (found && tbInfo.V < 0)
+      // Require a PROVEN tablebase loss for the opponent. A plain "tbInfo.V < 0" test also
+      // accepts a blessed loss (scored at only -EvaluatorSyzygy.BLESSED_WIN_LOSS_MAGNITUDE,
+      // about -0.05, and reported as GameResult.Draw) - a theoretical loss salvaged into a
+      // draw by the 50 move rule, for which claiming a proven win would be flatly wrong.
+      if (found && tbInfo.GameResult == GameResult.Checkmate && ParamsSelect.VIsForcedLoss(tbInfo.V))
       {
         // Opponent loses after this capture, meaning we have a winning move.
-        // Return win from our perspective.
-        v = 1.0f;
+        // Return a win from our perspective, using the proven (non-checkmate) win encoding so
+        // that the ParamsSelect proven-result tests recognize it; a bare 1.0 would not be
+        // distinguishable from an ordinary value head output. One extra ply is added for the
+        // capture move leading into the tablebase position.
+        v = ParamsSelect.WinPForProvenWin(NumVisitsInPath + 2, isImmediateCheckmate: false);
         d = 0.0f;
         return true;
       }

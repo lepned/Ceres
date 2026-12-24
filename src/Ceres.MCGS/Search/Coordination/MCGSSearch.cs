@@ -116,7 +116,7 @@ public partial class MCGSSearch
   /// <param name="nnEvaluators"></param>
   /// <param name="graphToPossiblyReuse"></param>
   /// <param name="selectWorkerPools"></param>
-  /// <param name="pathVisitPools">caller-owned per-iterator path visit slot pools, reused across searches</param>
+  /// <param name="iteratorBuffers">caller-owned per-iterator working storage, reused across searches</param>
   /// <param name="reusableNNBatches">caller-owned per-evaluator neural network input batches, reused across searches</param>
   /// <param name="paramsSelect"></param>
   /// <param name="paramsSearch"></param>
@@ -141,7 +141,7 @@ public partial class MCGSSearch
   public void Search(NNEvaluatorSet nnEvaluators,
                      Graph graphToPossiblyReuse,
                      WorkerPool<ExtendPathsWorkerInfo>[] selectWorkerPools,
-                     ArraySegmentPool<MCGSPathVisit>[] pathVisitPools,
+                     MCGSIteratorBuffers[] iteratorBuffers,
                      EncodedPositionBatchFlat[] reusableNNBatches,
                      ParamsSelect paramsSelect,
                      ParamsSearch paramsSearch,
@@ -430,7 +430,7 @@ As a workaround, EvaluatorSygyzy will just return as if no hit.
 
     Manager.Engine = new MCGSEngine(Manager, selectWorkerPools, graphToUse, searchRootPathFromGraphRoot == null ? []
                                                                                               : [.. searchRootPathFromGraphRoot],
-                                    pathVisitPools);
+                                    iteratorBuffers);
 
 #if DEBUG
     // Verify the search root actually represents the current position before searching it.
@@ -563,6 +563,11 @@ As a workaround, EvaluatorSygyzy will just return as if no hit.
 
     // Expected nodes added by this move's search (fresh graph => 0 initial nodes).
     long perMoveNodes = Math.Max(1, limit.EstNumSearchNodes(0, estimatedEPS));
+
+    if (MCGSParamsFixed.UseFlatTranspositionTable)
+    {
+      return (int)Math.Clamp(perMoveNodes, MCGSParamsFixed.DICTIONARY_SIZE_HINT_MIN, MCGSParamsFixed.FlatTableInitialCapacityMax);
+    }
 
     // The graph (and its dictionary) persists across the multiple moves that share a reused graph, so
     // anticipate some cross-move accumulation of distinct positions. Without reuse a single search adds

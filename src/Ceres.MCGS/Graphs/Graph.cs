@@ -453,7 +453,7 @@ public unsafe partial class Graph : IDisposable
       transpositionPositionAndSequence = (GraphEnabled && !skipPosSeqDict)
         ? new ConcurrentDictionaryExtendible<PosHash96MultisetFinalized, int>(DICTIONARY_CONCURRENCY, dictionarySizeHint)
         : null;
-      transpositionsPosStandalone = new ConcurrentDictionaryExtendible<PosHash64WithMove50AndReps, GNodeIndexSetIndex>(DICTIONARY_CONCURRENCY, dictionarySizeHint);
+      transpositionsPosStandalone = NewStandaloneDictionary(dictionarySizeHint);
     }
 
     // Ensure NodeIndexSetStore is cached locally before we use it
@@ -468,6 +468,47 @@ public unsafe partial class Graph : IDisposable
     MGMoveList rootMoves = new MGMoveList();
     MGMoveGen.GenerateMoves(in initialPos, rootMoves);
     InitializeNodeForPos(GraphRootNode, true, in initialPos, rootMoves, hash64, rootHash96Finalized, out _);
+  }
+
+
+  /// <summary>
+  /// Returns a new (empty) standalone transposition dictionary suitable for use with this graph.
+  /// </summary>
+  /// <param name="sizeHint">expected number of entries</param>
+  /// <returns></returns>
+  internal IConcurrentDictionary<PosHash64WithMove50AndReps, GNodeIndexSetIndex> NewStandaloneDictionary(int sizeHint)
+  {
+    const int DictionaryConcurrency = 16;
+    return MCGSParamsFixed.UseFlatTranspositionTable
+      ? new ConcurrentDictionaryFlat<PosHash64WithMove50AndReps, GNodeIndexSetIndex>(sizeHint, 2L * Store.MaxNodes)
+      : new ConcurrentDictionaryExtendible<PosHash64WithMove50AndReps, GNodeIndexSetIndex>(DictionaryConcurrency, sizeHint);
+  }
+
+
+  /// <summary>
+  /// Issues a prefetch for the transposition table entry which will be consulted if a child
+  /// having the specified position is subsequently expanded (see AddEdgeToNewOrExistingNode).
+  /// </summary>
+  /// <param name="standaloneHash"></param>
+  /// <param name="position"></param>
+  internal void PrefetchTranspositionEntry(PosHash64 standaloneHash, in MGPosition position)
+  {
+    PrefetchTranspositionEntry(SINGLE_DICTIONARY_POSITION_MODE && Store.UsesPositionEquivalenceMode
+        ? MGPositionHashing.Hash64WithMove50AndRepsAdded(standaloneHash, 0, default)
+        : MGPositionHashing.Hash64WithMove50AndRepsAdded(standaloneHash, position.RepetitionCount, position.Move50Category));
+  }
+
+
+  /// <summary>
+  /// Issues a prefetch for the standalone transposition table entry with specified key.
+  /// </summary>
+  /// <param name="key"></param>
+  internal void PrefetchTranspositionEntry(PosHash64WithMove50AndReps key)
+  {
+    if (transpositionsPosStandalone is ConcurrentDictionaryFlat<PosHash64WithMove50AndReps, GNodeIndexSetIndex> flatDictionary)
+    {
+      Prefetcher.PrefetchLevel1ForWrite(flatDictionary.HomeAddress(key));
+    }
   }
 
 
@@ -773,6 +814,51 @@ public unsafe partial class Graph : IDisposable
   /// Created lazily on first rewrite, disposed with the Graph.
   /// </summary>
   internal GraphRewriterScratchBuffers RewriterScratchBuffers;
+
+  #region Bookkeeping for GraphReuseManager (how much of this graph is still live)
+
+  /// <summary>
+  /// Upper bound on the number of nodes reachable from the search root as of the last reuse decision.
+  /// A new search root is a descendant of the previous one, so the set reachable from it can only
+  /// be the previously reachable set plus nodes added since; the bound is therefore carried forward
+  /// by adding the nodes each search creates, and is reset to the exact count by an extraction.
+  /// </summary>
+  internal int ReuseLiveUpperBound;
+
+  /// <summary>
+  /// Number of nodes known to be reachable from the search root (0 if unknown). Set when a
+  /// reachability count stops early at its threshold; cleared when an irreversible move is played,
+  /// since only then can the reachable set shrink materially.
+  /// </summary>
+  internal int ReuseLiveLowerBound;
+
+  /// <summary>
+  /// Number of nodes in the graph at the last reuse decision.
+  /// </summary>
+  internal int ReuseNodesAtLastDecision;
+
+  /// <summary>
+  /// Number of plies from graph root to search root at the last reuse decision.
+  /// </summary>
+  internal int ReusePathLengthAtLastDecision;
+
+  /// <summary>
+  /// Nodes recently added per search (the largest of the last few searches, decaying), which is
+  /// what "room for N more moves" is measured in.
+  /// </summary>
+  internal int ReuseRecentNodesPerSearch;
+
+  /// <summary>
+  /// Resident memory of the process at the last reuse decision (0 if not measured), and the growth
+  /// recently observed between consecutive decisions on this graph, expressed in nodes (largest of the
+  /// last few, decaying). The memory budget is shared by everything in the process (for example the
+  /// graph of a second engine playing in the same process), so this, and not merely this graph's own
+  /// growth, is what determines how many moves of room remain.
+  /// </summary>
+  internal long ReuseUsedBytesAtLastDecision;
+  internal int ReuseRecentMemoryGrowthNodes;
+
+  #endregion
 
   private bool disposedValue;
 
@@ -2053,6 +2139,12 @@ public unsafe partial class Graph : IDisposable
         Store.Dispose();
         RewriterScratchBuffers?.Dispose();
         RewriterScratchBuffers = null;
+      }
+
+      if (disposing)
+      {
+        // Null if the dictionary was handed over to another graph (see GraphExtractor).
+        (transpositionsPosStandalone as IDisposable)?.Dispose();
       }
 
       // Set large fields to null

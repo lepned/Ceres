@@ -257,6 +257,14 @@ namespace Ceres.Commands
       {
         FeatureBenchmarkPerft.Execute(keyValueArgs);
       }
+      else if (featureName == "REUSEBENCH")
+      {
+        Ceres.MCGS.Diagnostics.GraphReuseBench.Run(keyValueArgs);
+      }
+      else if (featureName == "MEMBENCH")
+      {
+        Ceres.MCGS.Diagnostics.GraphMemBench.Run(keyValueArgs);
+      }
 
       else if (featureName == "SERVER")
       {

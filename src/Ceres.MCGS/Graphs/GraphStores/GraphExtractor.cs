@@ -15,8 +15,11 @@
 
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 
 using Ceres.Chess.Positions;
@@ -24,6 +27,7 @@ using Ceres.MCGS.Graphs.GEdgeHeaders;
 using Ceres.MCGS.Graphs.GEdges;
 using Ceres.MCGS.Graphs.GNodes;
 using Ceres.MCGS.Search.Params;
+using Ceres.MCGS.Utils;
 
 #endregion
 
@@ -109,101 +113,241 @@ public static unsafe class GraphExtractor
                               GraphRewriter.FinalizePhaseTimings Finalize, bool UsedParallelCopy);
 
 
+  #region Prefetching
+
+  // Both the reachability search and the copy visit nodes of the source graph in an order which is known in advance
+  // but unrelated to their location in memory. The data for nodes ahead of the current one is therefore prefetched
+  // in stages, each of which requires the data requested by the stage before.
+  const int PrefetchDistanceNode = 24;
+  const int PrefetchDistanceHeaders = 16;
+  const int PrefetchDistanceEdges = 8;
+  const int PrefetchDistanceChildren = 3;
+
   /// <summary>
-  /// Enumerates (via one BFS, following expanded child edges) the nodes reachable from
-  /// <paramref name="rootIndex"/> — exactly the set <see cref="ExtractFromReachable"/> would retain.
-  /// Assigns new contiguous indices in BFS order (parent &lt; child for tree edges, which keeps the
-  /// downstream Phase 5a single-pass Q/D recomputation accurate). Mirrors
-  /// GraphRewriter.Phase1FindReachableNodes.
+  /// Prefetches data belonging to nodes which appear in a list of nodes shortly after the current position.
+  /// </summary>
+  /// <param name="graph"></param>
+  /// <param name="nodeIndices"></param>
+  /// <param name="current"></param>
+  /// <param name="allHeaders">if all edge headers will be needed, or only those of expanded edges</param>
+  static void PrefetchAhead(Graph graph, ReadOnlySpan<int> nodeIndices, int current, bool allHeaders)
+  {
+    if (current + PrefetchDistanceNode < nodeIndices.Length)
+    {
+      Prefetcher.PrefetchLevel1(graph.NodesBasePtr + nodeIndices[current + PrefetchDistanceNode]);
+    }
+
+    if (current + PrefetchDistanceHeaders < nodeIndices.Length)
+    {
+      ref readonly GNodeStruct node = ref graph.NodesBasePtr[nodeIndices[current + PrefetchDistanceHeaders]];
+      int numHeaders = allHeaders ? node.NumPolicyMoves : node.NumEdgesExpanded;
+      if (numHeaders > 0 && HasEdgeHeaders(in node))
+      {
+        byte* headers = (byte*)HeadersPtr(graph, in node);
+        for (int offset = 0; offset < numHeaders * sizeof(GEdgeHeaderStruct); offset += 64)
+        {
+          Prefetcher.PrefetchLevel1(headers + offset);
+        }
+      }
+    }
+
+    if (current + PrefetchDistanceEdges < nodeIndices.Length)
+    {
+      ref readonly GNodeStruct node = ref graph.NodesBasePtr[nodeIndices[current + PrefetchDistanceEdges]];
+      if (node.NumEdgesExpanded > 0 && HasEdgeHeaders(in node))
+      {
+        GEdgeHeaderStruct* headers = HeadersPtr(graph, in node);
+        for (int i = 0; i < node.NumEdgesExpanded && headers[i].IsExpanded; i += GEdgeStore.NUM_EDGES_PER_BLOCK)
+        {
+          byte* block = (byte*)(graph.EdgeBlocksBasePtr + headers[i].EdgeStoreBlockIndex);
+          Prefetcher.PrefetchLevel1(block);
+          if (i + 2 < node.NumEdgesExpanded)
+          {
+            Prefetcher.PrefetchLevel1(block + 64);
+          }
+        }
+      }
+    }
+  }
+
+
+  /// <summary>
+  /// Prefetches the entries of the index map for the children of a node shortly after the current position.
+  /// </summary>
+  static void PrefetchChildIndices(Graph graph, ReadOnlySpan<int> nodeIndices, int current, int* oldToNew)
+  {
+    if (current + PrefetchDistanceChildren < nodeIndices.Length)
+    {
+      ref readonly GNodeStruct node = ref graph.NodesBasePtr[nodeIndices[current + PrefetchDistanceChildren]];
+      if (node.NumEdgesExpanded > 0 && HasEdgeHeaders(in node))
+      {
+        GEdgeHeaderStruct* headers = HeadersPtr(graph, in node);
+        for (int i = 0; i < node.NumEdgesExpanded && headers[i].IsExpanded; i++)
+        {
+          GEdgeStruct* block = (GEdgeStruct*)(graph.EdgeBlocksBasePtr + headers[i].EdgeStoreBlockIndex);
+          Prefetcher.PrefetchLevel1(oldToNew + block[i % GEdgeStore.NUM_EDGES_PER_BLOCK].ChildNodeIndex.Index);
+        }
+      }
+    }
+  }
+
+
+  static bool HasEdgeHeaders(in GNodeStruct node) => !node.edgeHeaderBlockIndexOrDeferredNode.IsNull
+                                                  && !node.edgeHeaderBlockIndexOrDeferredNode.IsNodeIndex;
+
+  static GEdgeHeaderStruct* HeadersPtr(Graph graph, in GNodeStruct node)
+    => graph.EdgeHeadersBasePtr + GEdgeHeadersStore.NUM_EDGE_HEADERS_PER_BLOCK * node.edgeHeaderBlockIndexOrDeferredNode.BlockIndexIntoEdgeHeaderStore;
+
+  #endregion
+
+
+  /// <summary>
+  /// Frontiers smaller than this are expanded on the calling thread.
+  /// </summary>
+  const int PARALLEL_BFS_MIN_FRONTIER = 4096;
+
+
+  /// <summary>
+  /// Enumerates (following expanded child edges) the nodes reachable from <paramref name="rootIndex"/>
+  /// - exactly the set <see cref="ExtractFromReachable"/> would retain - and assigns them their new
+  /// contiguous indices (position k in the returned list becomes node k+1 of an extracted graph).
   ///
-  /// Stops early and returns <see cref="ReachableSet.Aborted"/> == true (with NewToOld == null) once
-  /// the running count exceeds <paramref name="abortAbove"/>, so cost is bounded to
-  /// O(min(reachable, abortAbove)) when the caller only needs a thresholded answer (reuse/abandon).
-  /// Uses a cheap BitArray for the visited set; the full old->new index map (a large int[]) is built
+  /// The enumeration is a level-synchronous breadth-first search run on all processors: the root, then
+  /// every node first reached at distance 1, then distance 2, and so on. A node is claimed by exactly one
+  /// thread (interlocked test-and-set of its visited bit), so the SET returned is exactly the reachable
+  /// set. Every node follows the node which discovered it, which is the only ordering property the
+  /// extraction relies on; the order WITHIN a level depends on thread timing, so two extractions of the
+  /// same graph can number their nodes differently (contents and statistics are identical).
+  ///
+  /// Stops early and returns <see cref="ReachableSet.Aborted"/> == true (with NewToOld == null) once the
+  /// running count exceeds <paramref name="abortAbove"/>; the threshold is tested once per level, so the
+  /// count returned can overshoot it by one level. The full old->new index map (a large int[]) is built
   /// only later, in <see cref="ExtractFromReachable"/>, i.e. only when we actually extract.
   /// </summary>
   public static ReachableSet EnumerateReachable(Graph graph, NodeIndex rootIndex, int abortAbove = int.MaxValue)
   {
     int numNodes = graph.NodesStore.NumTotalNodes;
-    BitArray visited = new(numNodes);
+    int[] visited = new int[(numNodes + 31) / 32];
+    visited[rootIndex.Index >> 5] |= 1 << (rootIndex.Index & 31);
+
     List<int> newToOld = new(Math.Min(graph.NodesStore.NumUsedNodes, 1024));
-    Queue<int> queue = new();
-
-    visited.Set(rootIndex.Index, true);
     newToOld.Add(rootIndex.Index);
-    queue.Enqueue(rootIndex.Index);
 
-    while (queue.Count > 0)
+    int[] frontier = [rootIndex.Index];
+    int frontierCount = 1;
+    object mergeLock = new();
+    int dop = Math.Max(1, System.Environment.ProcessorCount);
+    ParallelOptions options = new() { MaxDegreeOfParallelism = dop };
+
+    while (frontierCount > 0)
     {
-      int oldIdx = queue.Dequeue();
-      ref GNodeStruct nr = ref graph.NodesBufferOS[oldIdx];
+      List<(int[] items, int count)> parts = new();
+      int[] curFrontier = frontier;
+      int curCount = frontierCount;
 
-      int numExpanded = nr.NumEdgesExpanded;
-      if (numExpanded == 0
-       || nr.NumPolicyMoves == 0
-       || nr.edgeHeaderBlockIndexOrDeferredNode.IsNull
-       || nr.edgeHeaderBlockIndexOrDeferredNode.IsNodeIndex)
+      void ExpandRange(int from, int to)
       {
-        continue;
-      }
-
-      int headerBlockIdx = nr.edgeHeaderBlockIndexOrDeferredNode.BlockIndexIntoEdgeHeaderStore;
-      Span<GEdgeHeaderStruct> headers = graph.EdgeHeadersStore.SpanAtBlockIndex(headerBlockIdx, nr.NumPolicyMoves);
-
-      int lastEdgeBlock = -1;
-      Span<GEdgeStruct> cachedEdgeSpan = default;
-      for (int i = 0; i < numExpanded; i++)
-      {
-        if (!headers[i].IsExpanded)
+        int[] local = new int[Math.Max(256, (to - from) * 2)];
+        int localCount = 0;
+        ReadOnlySpan<int> frontierNodes = curFrontier.AsSpan(0, curCount);
+        for (int f = from; f < to; f++)
         {
-          continue;
-        }
+          PrefetchAhead(graph, frontierNodes, f, allHeaders: false);
+          ref GNodeStruct nr = ref graph.NodesBufferOS[curFrontier[f]];
 
-        int edgeBlock = headers[i].EdgeStoreBlockIndex;
-        if (edgeBlock != lastEdgeBlock)
-        {
-          cachedEdgeSpan = graph.EdgesStore.SpanAtBlockIndex(edgeBlock);
-          lastEdgeBlock = edgeBlock;
-        }
-        ref GEdgeStruct edge = ref cachedEdgeSpan[i % GEdgeStore.NUM_EDGES_PER_BLOCK];
-
-        if (edge.Type == GEdgeStruct.EdgeType.ChildEdge && !edge.ChildNodeIndex.IsNull)
-        {
-          int childIdx = edge.ChildNodeIndex.Index;
-          if (!visited.Get(childIdx))
+          int numExpanded = nr.NumEdgesExpanded;
+          if (numExpanded == 0
+           || nr.NumPolicyMoves == 0
+           || nr.edgeHeaderBlockIndexOrDeferredNode.IsNull
+           || nr.edgeHeaderBlockIndexOrDeferredNode.IsNodeIndex)
           {
-            visited.Set(childIdx, true);
-            newToOld.Add(childIdx);
-            if (newToOld.Count > abortAbove)
+            continue;
+          }
+
+          int headerBlockIdx = nr.edgeHeaderBlockIndexOrDeferredNode.BlockIndexIntoEdgeHeaderStore;
+          Span<GEdgeHeaderStruct> headers = graph.EdgeHeadersStore.SpanAtBlockIndex(headerBlockIdx, nr.NumPolicyMoves);
+
+          int lastEdgeBlock = -1;
+          Span<GEdgeStruct> cachedEdgeSpan = default;
+          for (int i = 0; i < numExpanded; i++)
+          {
+            if (!headers[i].IsExpanded)
             {
-              // Beyond the threshold the caller cares about; drop the (now useless) ordering list.
-              return new ReachableSet(newToOld.Count, null, true);
+              continue;
             }
-            queue.Enqueue(childIdx);
+
+            int edgeBlock = headers[i].EdgeStoreBlockIndex;
+            if (edgeBlock != lastEdgeBlock)
+            {
+              cachedEdgeSpan = graph.EdgesStore.SpanAtBlockIndex(edgeBlock);
+              lastEdgeBlock = edgeBlock;
+            }
+            ref GEdgeStruct edge = ref cachedEdgeSpan[i % GEdgeStore.NUM_EDGES_PER_BLOCK];
+
+            if (edge.Type == GEdgeStruct.EdgeType.ChildEdge && !edge.ChildNodeIndex.IsNull)
+            {
+              int childIdx = edge.ChildNodeIndex.Index;
+              ref int word = ref visited[childIdx >> 5];
+              int bit = 1 << (childIdx & 31);
+              if ((System.Threading.Volatile.Read(ref word) & bit) == 0
+               && (System.Threading.Interlocked.Or(ref word, bit) & bit) == 0)
+              {
+                if (localCount == local.Length)
+                {
+                  Array.Resize(ref local, local.Length * 2);
+                }
+                local[localCount++] = childIdx;
+              }
+            }
+          }
+        }
+
+        if (localCount > 0)
+        {
+          lock (mergeLock)
+          {
+            parts.Add((local, localCount));
           }
         }
       }
+
+      if (curCount < PARALLEL_BFS_MIN_FRONTIER)
+      {
+        ExpandRange(0, curCount);
+      }
+      else
+      {
+        int chunk = Math.Max(256, curCount / (dop * 16));
+        Parallel.ForEach(System.Collections.Concurrent.Partitioner.Create(0, curCount, chunk), options,
+                         range => ExpandRange(range.Item1, range.Item2));
+      }
+
+      int nextCount = 0;
+      foreach ((int[] items, int count) in parts)
+      {
+        nextCount += count;
+      }
+
+      if ((long)newToOld.Count + nextCount > abortAbove)
+      {
+        // Beyond the threshold the caller cares about; drop the (now useless) ordering list.
+        return new ReachableSet(newToOld.Count + nextCount, null, true);
+      }
+
+      int[] next = new int[nextCount];
+      int pos = 0;
+      foreach ((int[] items, int count) in parts)
+      {
+        Array.Copy(items, 0, next, pos, count);
+        pos += count;
+      }
+      newToOld.AddRange(next);
+
+      frontier = next;
+      frontierCount = nextCount;
     }
 
     return new ReachableSet(newToOld.Count, newToOld, false);
-  }
-
-
-  /// <summary>
-  /// Convenience wrapper: enumerate the full reachable set and extract it. Used by callers that do not
-  /// run their own decision/enumeration. The reuse decision instead calls <see cref="EnumerateReachable"/>
-  /// and <see cref="ExtractFromReachable"/> directly so the BFS is shared with the decision.
-  /// <paramref name="maxNodesToExtract"/> is RESERVED — not enforced in v1 (full reachable set is copied).
-  /// </summary>
-  public static ExtractResult TryExtract(Graph oldGraph, NodeIndex newRootIndex,
-                                         PositionWithHistory priorMoves,
-                                         int maxNodesToExtract = int.MaxValue,
-                                         int maxNodesTargetStore = -1)
-  {
-    Stopwatch sw = Stopwatch.StartNew();
-    ReachableSet reachable = EnumerateReachable(oldGraph, newRootIndex, int.MaxValue);
-    double enumerateSeconds = sw.Elapsed.TotalSeconds;
-    return ExtractFromReachable(oldGraph, newRootIndex, priorMoves, reachable, enumerateSeconds, maxNodesTargetStore);
   }
 
 
@@ -223,7 +367,8 @@ public static unsafe class GraphExtractor
   public static ExtractResult ExtractFromReachable(Graph oldGraph, NodeIndex newRootIndex,
                                                    PositionWithHistory priorMoves,
                                                    ReachableSet reachable, double enumerateSeconds,
-                                                   int maxNodesTargetStore = -1)
+                                                   int maxNodesTargetStore = -1,
+                                                   bool carryOverDictionaries = true)
   {
     int numUsedOld = oldGraph.NodesStore.NumUsedNodes;
     int numReachable = reachable.Count;
@@ -248,10 +393,14 @@ public static unsafe class GraphExtractor
     // allocation, and it happens only here on the extract path (the reuse/abandon decision used the
     // cheap BitArray inside EnumerateReachable and never reaches this point).
     int[] oldToNew = new int[numNodesOld];                 // 0 == not reachable
-    for (int k = 0; k < numReachable; k++)
+    Parallel.ForEach(Partitioner.Create(0, numReachable, NODES_PER_RANGE), range =>
     {
-      oldToNew[newToOld[k]] = k + 1;
-    }
+      ReadOnlySpan<int> order = CollectionsMarshal.AsSpan(newToOld);
+      for (int k = range.Item1; k < range.Item2; k++)
+      {
+        oldToNew[order[k]] = k + 1;
+      }
+    });
 
     // We carry the prior graph's transposition dictionaries over to the new graph below (and Phase 6
     // of FinalizeAfterCopy refills them in place), so the new graph's own constructor-built dictionaries
@@ -269,7 +418,7 @@ public static unsafe class GraphExtractor
                          priorHistory: priorMoves,
                          testFlag: oldGraph.TestFlag,
                          maintainSiblingSets: oldGraph.MaintainSiblingSets,
-                         dictionarySizeHint: 1);
+                         dictionarySizeHint: carryOverDictionaries ? 1 : numReachable);
 
     // Carry over the prior graph's transposition dictionary ALLOCATION. Extraction remaps every node
     // index, so the entry VALUES (node indices / GNodeIndexSetIndex) cannot be reused -- but the
@@ -279,10 +428,16 @@ public static unsafe class GraphExtractor
     // the copy loop below) reads them, and Phase 6 clears each one before refilling. The old graph is
     // disposed by the caller after we return; Dispose only nulls these (now-null) fields and frees the
     // native store, so the managed dictionaries live on, owned by the new graph.
-    newGraph.transpositionsPosStandalone = oldGraph.transpositionsPosStandalone;
-    newGraph.transpositionPositionAndSequence = oldGraph.transpositionPositionAndSequence;
-    oldGraph.transpositionsPosStandalone = null;
-    oldGraph.transpositionPositionAndSequence = null;
+    // (carryOverDictionaries == false is a benchmarking aid: the new graph keeps its own freshly
+    //  allocated dictionaries, leaving the old graph fully intact and still searchable.)
+    if (carryOverDictionaries)
+    {
+      (newGraph.transpositionsPosStandalone as IDisposable)?.Dispose();
+      newGraph.transpositionsPosStandalone = oldGraph.transpositionsPosStandalone;
+      newGraph.transpositionPositionAndSequence = oldGraph.transpositionPositionAndSequence;
+      oldGraph.transpositionsPosStandalone = null;
+      oldGraph.transpositionPositionAndSequence = null;
+    }
 
     // Commit node-store pages for indices [0..numReachable] before any direct write. The copy loop
     // writes nodes directly (not via AllocateNext) so the node buffer never grows during the loop,
@@ -292,18 +447,38 @@ public static unsafe class GraphExtractor
     bool hasState = oldGraph.Store.HasState && oldGraph.Store.AllStateVectors != null;
 
     bool useParallel = USE_PARALLEL_COPY && numReachable >= PARALLEL_COPY_MIN_NODES;
+    ParentLinks parentLinks = new(numReachable);
     if (useParallel)
     {
       // Each node writes disjoint memory (its own node slot + freshly-allocated header/edge blocks);
       // block allocation is thread-safe; oldToNew and the source graph are read-only.
-      Parallel.For(0, numReachable, k => CopyNode(oldGraph, newGraph, newToOld[k], k + 1, oldToNew, hasState));
+      // Each worker sub-allocates header/edge blocks from private runs (see CopyArena).
+      Parallel.ForEach(Partitioner.Create(0, numReachable, NODES_PER_RANGE),
+                       () => new CopyArena(),
+                       (range, _, arena) =>
+                       {
+                         ReadOnlySpan<int> order = CollectionsMarshal.AsSpan(newToOld);
+                         fixed (int* oldToNewPtr = oldToNew)
+                         {
+                           for (int k = range.Item1; k < range.Item2; k++)
+                           {
+                             PrefetchAhead(oldGraph, order, k, allHeaders: true);
+                             PrefetchChildIndices(oldGraph, order, k, oldToNewPtr);
+                             CopyNode(oldGraph, newGraph, order[k], k + 1, oldToNew, hasState, parentLinks, arena.AdditionalParents, arena);
+                           }
+                         }
+                         return arena;
+                       },
+                       arena => parentLinks.AddAdditional(arena.AdditionalParents));
     }
     else
     {
+      List<(int parent, int child)> additionalParents = new();
       for (int k = 0; k < numReachable; k++)
       {
-        CopyNode(oldGraph, newGraph, newToOld[k], k + 1, oldToNew, hasState);
+        CopyNode(oldGraph, newGraph, newToOld[k], k + 1, oldToNew, hasState, parentLinks, additionalParents);
       }
+      parentLinks.AddAdditional(additionalParents);
     }
 
     // Establish the used-node count for the new graph (null node 0 + nodes [1..numReachable]).
@@ -313,16 +488,21 @@ public static unsafe class GraphExtractor
       newGraph.NodesStore.AllStates = newGraph.Store.AllStateVectors;
     }
 
+    parentLinks.Install(newGraph);
+
     double copySeconds = swPhase.Elapsed.TotalSeconds;
 
     // ---- Phase E5: rebuild all derived state via the shared rewriter tail phases ----
     swPhase.Restart();
-    GraphRewriter.FinalizePhaseTimings finalizeTimings = GraphRewriter.FinalizeAfterCopy(newGraph, numReachable, priorMoves);
+    GraphRewriter.FinalizePhaseTimings finalizeTimings = GraphRewriter.FinalizeAfterCopy(newGraph, numReachable, priorMoves, nodesComplete: true);
     double finalizeSeconds = swPhase.Elapsed.TotalSeconds;
 
     // Carry over the cross-graph evaluation-reuse provider (opponent graph reuse). The MCGSSearch
     // re-attach site only runs on the from-scratch branch, so we must propagate it here.
-    newGraph.ReuseGraphProvider = oldGraph.ReuseGraphProvider;
+    if (carryOverDictionaries)
+    {
+      newGraph.ReuseGraphProvider = oldGraph.ReuseGraphProvider;
+    }
 
     float retention = numUsedOld > 0 ? (float)numReachable / numUsedOld : 0f;
     double elapsedSeconds = enumerateSeconds + copySeconds + finalizeSeconds;
@@ -338,7 +518,132 @@ public static unsafe class GraphExtractor
   /// header/edge blocks it allocates itself (allocation is thread-safe), and reads only read-only
   /// state (the source graph and <paramref name="oldToNew"/>).
   /// </summary>
-  static void CopyNode(Graph oldGraph, Graph newGraph, int oldIdx, int newIdx, int[] oldToNew, bool hasState)
+  /// <summary>
+  /// Private allocation runs for one copying thread. Without these, every thread bump-allocates
+  /// its header and edge blocks from the single shared frontier of each store, so each fresh 4 KB
+  /// page of the new graph is first written by many threads at once: all of them take a page fault
+  /// for it, the kernel allocates and zeroes a page for each, and all but one are thrown away
+  /// (measured: ~12 page faults per page actually needed, and ~30 of 32 cores in the kernel).
+  /// </summary>
+  sealed class CopyArena
+  {
+    public long HdrNext, HdrEnd, EdgeNext, EdgeEnd;
+    public readonly List<(int parent, int child)> AdditionalParents = new();
+  }
+
+
+  /// <summary>
+  /// Number of consecutive nodes assigned to a thread at a time.
+  /// </summary>
+  const int NODES_PER_RANGE = 4096;
+
+
+  /// <summary>
+  /// Collects the parent links of the new graph while its nodes are being copied (concurrently, in any order).
+  ///
+  /// The first parent of each node must be such that following first parents always leads to the root
+  /// (see GraphRewriter.Phase5RebuildParentStore). Here it is the parent with the smallest new index. This has the
+  /// required property because new indices were assigned in breadth first order: the node from which a node was
+  /// discovered has a smaller index than the node itself, therefore so does its parent with the smallest index.
+  /// </summary>
+  sealed class ParentLinks
+  {
+    /// <summary>
+    /// For each node (by new index) its parent with the smallest index so far seen, or 0 if none.
+    /// </summary>
+    readonly int[] firstParent;
+
+    /// <summary>
+    /// All other parents (which only transposition nodes have).
+    /// </summary>
+    readonly List<List<(int parent, int child)>> additional = new();
+
+
+    public ParentLinks(int numNodes) => firstParent = new int[numNodes + 1];
+
+
+    /// <summary>
+    /// Records a link. If this is not the first one for the child then the
+    /// parent having the larger index is appended to the list of the calling thread.
+    /// </summary>
+    public void Add(int parent, int child, List<(int parent, int child)> additionalParents)
+    {
+      ref int slot = ref firstParent[child];
+      int existing = Interlocked.CompareExchange(ref slot, parent, 0);
+      while (existing != 0)
+      {
+        if (parent >= existing)
+        {
+          additionalParents.Add((parent, child));
+          return;
+        }
+
+        int seen = Interlocked.CompareExchange(ref slot, parent, existing);
+        if (seen == existing)
+        {
+          additionalParents.Add((existing, child));
+          return;
+        }
+        existing = seen;
+      }
+    }
+
+
+    /// <summary>
+    /// Contributes a list of additional parents filled by one thread.
+    /// </summary>
+    public void AddAdditional(List<(int parent, int child)> additionalParents)
+    {
+      lock (additional)
+      {
+        additional.Add(additionalParents);
+      }
+    }
+
+
+    /// <summary>
+    /// Creates all links in the new graph (to which there must be no concurrent access).
+    /// </summary>
+    public void Install(Graph graph)
+    {
+      Parallel.ForEach(Partitioner.Create(GraphStore.ROOT_NODE_INDEX, firstParent.Length, 16 * NODES_PER_RANGE), range =>
+      {
+        for (int i = range.Item1; i < range.Item2; i++)
+        {
+          if (firstParent[i] != 0)
+          {
+            graph.NodesBasePtr[i].ParentsHeader = firstParent[i];
+          }
+        }
+      });
+
+      // The links of any one child must all be created by the same thread.
+      graph.Store.IsRewriting = true;
+      int numPartitions = System.Environment.ProcessorCount;
+      Parallel.For(0, numPartitions, partition =>
+      {
+        foreach (List<(int parent, int child)> links in additional)
+        {
+          foreach ((int parent, int child) in links)
+          {
+            if (child % numPartitions == partition)
+            {
+              graph.ParentsStore.CreateParentEdge(new NodeIndex(parent), new NodeIndex(child));
+            }
+          }
+        }
+      });
+      graph.Store.IsRewriting = false;
+    }
+  }
+
+  const int ARENA_HDR_BLOCKS = 8192;
+  const int ARENA_EDGE_BLOCKS = 16384;
+
+
+  static void CopyNode(Graph oldGraph, Graph newGraph, int oldIdx, int newIdx, int[] oldToNew, bool hasState,
+                       ParentLinks parentLinks, List<(int parent, int child)> additionalParents,
+                       CopyArena arena = null)
   {
     ref GNodeStruct srcRef = ref oldGraph.NodesBufferOS[oldIdx];
 
@@ -346,8 +651,10 @@ public static unsafe class GraphExtractor
     newGraph.NodesBufferOS[newIdx] = srcRef;
     ref GNodeStruct dstRef = ref newGraph.NodesBufferOS[newIdx];
 
-    // Parent linkage is rebuilt from scratch in Phase 5; root/search flags are reset in Phase 5b.
+    // Parent linkage is created by ParentLinks.Install; the flags of the new root are set in Phase 5b.
     dstRef.ParentsHeader = default;
+    dstRef.miscFields.IsGraphRoot = false;
+    dstRef.miscFields.IsSearchRoot = false;
 
     // Carry over the per-node state vector reference, if any.
     if (hasState && oldIdx < oldGraph.Store.AllStateVectors.Length)
@@ -390,7 +697,22 @@ public static unsafe class GraphExtractor
       int srcHdrBlock = srcRef.edgeHeaderBlockIndexOrDeferredNode.BlockIndexIntoEdgeHeaderStore;
       Span<GEdgeHeaderStruct> srcHeaders = oldGraph.EdgeHeadersStore.SpanAtBlockIndex(srcHdrBlock, (byte)nPol);
 
-      int dstHdrBlock = (int)newGraph.EdgeHeadersStore.AllocateEntriesStartBlock(nPol);
+      int dstHdrBlock;
+      if (arena != null)
+      {
+        int hdrBlocksNeeded = newGraph.EdgeHeadersStore.NumBlocksReservedForNumItems(nPol);
+        if (arena.HdrNext + hdrBlocksNeeded > arena.HdrEnd)
+        {
+          arena.HdrNext = newGraph.EdgeHeadersStore.AllocateEntriesStartBlock(ARENA_HDR_BLOCKS * (int)GEdgeHeadersStore.NUM_EDGE_HEADERS_PER_BLOCK);
+          arena.HdrEnd = arena.HdrNext + ARENA_HDR_BLOCKS;
+        }
+        dstHdrBlock = (int)arena.HdrNext;
+        arena.HdrNext += hdrBlocksNeeded;
+      }
+      else
+      {
+        dstHdrBlock = (int)newGraph.EdgeHeadersStore.AllocateEntriesStartBlock(nPol);
+      }
       dstRef.edgeHeaderBlockIndexOrDeferredNode = new EdgeHeaderBlockIndexOrNodeIndex(dstHdrBlock);
       Span<GEdgeHeaderStruct> dstHeaders = newGraph.EdgeHeadersStore.SpanAtBlockIndex(dstHdrBlock, (byte)nPol);
 
@@ -411,7 +733,19 @@ public static unsafe class GraphExtractor
         int offset = i % GEdgeStore.NUM_EDGES_PER_BLOCK;
         if (offset == 0)
         {
-          newEdgeBlock = (int)newGraph.EdgesStore.AllocatedNewBlock();   // fresh block: trailing slots are zero
+          if (arena != null)
+          {
+            if (arena.EdgeNext >= arena.EdgeEnd)
+            {
+              arena.EdgeNext = newGraph.EdgesStore.AllocateBlocks(ARENA_EDGE_BLOCKS);
+              arena.EdgeEnd = arena.EdgeNext + ARENA_EDGE_BLOCKS;
+            }
+            newEdgeBlock = (int)arena.EdgeNext++;
+          }
+          else
+          {
+            newEdgeBlock = (int)newGraph.EdgesStore.AllocatedNewBlock();   // fresh block: trailing slots are zero
+          }
         }
 
         int srcEdgeBlock = srcHeaders[i].EdgeStoreBlockIndex;
@@ -428,6 +762,11 @@ public static unsafe class GraphExtractor
           int oc = edgeCopy.ChildNodeIndex.Index;
           int nc = (oc > 0 && oc < oldToNew.Length) ? oldToNew[oc] : 0;
           edgeCopy.ChildNodeIndex = nc > 0 ? new NodeIndex(nc) : default;
+
+          if (nc > 0 && edgeCopy.Type == GEdgeStruct.EdgeType.ChildEdge)
+          {
+            parentLinks.Add(newIdx, nc, additionalParents);
+          }
         }
 
         newGraph.EdgesStore.SpanAtBlockIndex(newEdgeBlock)[offset] = edgeCopy;
