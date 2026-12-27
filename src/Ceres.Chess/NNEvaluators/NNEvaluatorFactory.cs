@@ -164,6 +164,7 @@ namespace Ceres.Chess.NNEvaluators
       if (def.Options != null)
       {
         evaluator.Options = def.Options;
+        evaluator.UpdateActionTemperature();
       }
 
       if (shortID != null)
@@ -447,6 +448,8 @@ namespace Ceres.Chess.NNEvaluators
             onnxEngine.ConverterToFlat = (options, o, history, squaresBytes, squares, legalMoveIndices)
               => TPGConvertersToFlat.ConvertToFlatTPG(options, o, history, squaresBytes, squares, legalMoveIndices);
 
+            onnxEngine.UpdateActionTemperature();
+
             return onnxEngine;
           }
 
@@ -728,7 +731,8 @@ namespace Ceres.Chess.NNEvaluators
       {
         NNEvaluatorDeviceComboType.Split => new NNEvaluatorSplit(evaluators, fractions, def.MinSplitNumPositions),
         NNEvaluatorDeviceComboType.RoundRobin => new NNEvaluatorRoundRobin(evaluators),
-        NNEvaluatorDeviceComboType.Pooled => new NNEvaluatorPooled(evaluators, NNEvaluatorPooled.DefaultBatchSizeThreshold, NNEvaluatorPooled.DefaultBatchDelayMS),
+        NNEvaluatorDeviceComboType.Pooled => new NNEvaluatorPooled(evaluators, NNEvaluatorPooled.DefaultBatchSizeThreshold, NNEvaluatorPooled.DefaultBatchDelayMS,
+                                                                       deviceIndices: def.Devices.Select(d => d.Device.DeviceIndex).ToArray()),
         NNEvaluatorDeviceComboType.Compare => new NNEvaluatorCompare(evaluators),
         _ => throw new NotImplementedException()
       };
